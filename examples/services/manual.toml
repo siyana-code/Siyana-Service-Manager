@@ -1,0 +1,4 @@
+# Not started at boot; start it with `siyanactl start manual`.
+description = "Started on demand (demo)"
+exec = ["/bin/sh", "-c", "echo 'manual: up'; exec sleep infinity"]
+enabled = false

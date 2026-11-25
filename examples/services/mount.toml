@@ -1,0 +1,6 @@
+# A oneshot: runs to completion. Services that require it wait until it
+# exits successfully.
+description = "Mount filesystems (demo)"
+kind = "oneshot"
+exec = ["/bin/sh", "-c", "echo 'mount: mounting...'; sleep 1; echo 'mount: done'"]
+requires = ["devd"]

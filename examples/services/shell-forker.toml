@@ -1,0 +1,5 @@
+# Forks a child in the background. Stopping the service stops the whole
+# process group, child included.
+description = "Daemon with a child process (demo)"
+exec = ["/bin/sh", "-c", "sleep infinity & echo 'shell-forker: child started'; wait"]
+requires = ["logd"]

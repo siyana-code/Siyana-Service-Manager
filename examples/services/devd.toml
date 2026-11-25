@@ -1,0 +1,3 @@
+# Stand-in for a device manager: a long-running daemon with no dependencies.
+description = "Device manager (demo)"
+exec = ["/bin/sh", "-c", "echo 'devd: up'; exec sleep infinity"]

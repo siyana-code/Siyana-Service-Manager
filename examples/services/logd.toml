@@ -1,0 +1,4 @@
+description = "Logging daemon (demo)"
+exec = ["/bin/sh", "-c", "echo 'logd: up'; exec sleep infinity"]
+requires = ["devd", "mount"]
+stop_timeout_ms = 2000

@@ -1,0 +1,19 @@
+[package]
+name = "siyana-service-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Siyana OS init and service manager"
+repository = "https://github.com/siyana-code/Siyana-Service-Manager"
+
+[[bin]]
+name = "siyana-init"
+path = "src/bin/siyana-init.rs"
+
+[[bin]]
+name = "siyanactl"
+path = "src/bin/siyanactl.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+libc = "0.2"
