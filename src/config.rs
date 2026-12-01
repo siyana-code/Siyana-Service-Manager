@@ -10,11 +10,14 @@
 //!
 //! The service name is the file name without `.toml`, unless `name` is set.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::time::Duration;
 
+use libsiyana::fs::{self, FileType};
 use serde::Deserialize;
 
 /// How long a service must stay up before its failure counter resets.
@@ -65,12 +68,12 @@ pub struct Service {
     /// Consecutive failures allowed before init gives up on the service.
     #[serde(default = "default_max_restarts")]
     pub max_restarts: u32,
-    /// Time between SIGTERM and SIGKILL when stopping.
+    /// Time between asking a service to stop (Terminate) and forcing it (Kill).
     #[serde(default = "default_stop_timeout_ms")]
     pub stop_timeout_ms: u64,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    pub working_dir: Option<PathBuf>,
+    pub working_dir: Option<String>,
     /// Start at boot. Disabled services start only via `siyanactl start`.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -142,43 +145,41 @@ pub fn valid_name(name: &str) -> bool {
 
 #[derive(Debug)]
 pub enum ConfigError {
-    Io(PathBuf, std::io::Error),
-    Parse(PathBuf, String),
-    Duplicate(String, PathBuf),
+    Io(String, libsiyana::Error),
+    Parse(String, String),
+    Duplicate(String, String),
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ConfigError::Io(p, e) => write!(f, "{}: {e}", p.display()),
-            ConfigError::Parse(p, e) => write!(f, "{}: {e}", p.display()),
+            ConfigError::Io(p, e) => write!(f, "{p}: {e}"),
+            ConfigError::Parse(p, e) => write!(f, "{p}: {e}"),
             ConfigError::Duplicate(name, p) => {
-                write!(f, "{}: service {name:?} is already defined", p.display())
+                write!(f, "{p}: service {name:?} is already defined")
             }
         }
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl core::error::Error for ConfigError {}
 
 /// Load every `*.toml` file in `dir`, sorted by file name.
-pub fn load_dir(dir: &Path) -> Result<Vec<Service>, ConfigError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| ConfigError::Io(dir.into(), e))?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| ConfigError::Io(dir.into(), e))?.path();
-        if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-
+pub fn load_dir(dir: &str) -> Result<Vec<Service>, ConfigError> {
+    // `read_dir` returns entries sorted by name.
+    let entries = fs::read_dir(dir).map_err(|e| ConfigError::Io(dir.to_string(), e))?;
     let mut services = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io(path.clone(), e))?;
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let svc = Service::parse(&text, &stem).map_err(|e| ConfigError::Parse(path.clone(), e))?;
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let Some(stem) = entry.name.strip_suffix(".toml") else {
+            continue;
+        };
+        if entry.file_type != FileType::File {
+            continue;
+        }
+        let path = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
+        let text = fs::read_to_string(&path).map_err(|e| ConfigError::Io(path.clone(), e))?;
+        let svc = Service::parse(&text, stem).map_err(|e| ConfigError::Parse(path.clone(), e))?;
         if !seen.insert(svc.name.clone()) {
             return Err(ConfigError::Duplicate(svc.name, path));
         }

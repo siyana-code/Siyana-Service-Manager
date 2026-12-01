@@ -1,7 +1,10 @@
 //! Dependency ordering between services (`requires`).
 
-use std::collections::HashMap;
-use std::fmt;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::config::Service;
 
@@ -30,7 +33,7 @@ impl fmt::Display for GraphError {
     }
 }
 
-impl std::error::Error for GraphError {}
+impl core::error::Error for GraphError {}
 
 /// Resolved dependency graph, by index into the service list.
 #[derive(Debug)]
@@ -45,7 +48,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn build(services: &[Service]) -> Result<Graph, GraphError> {
-        let index: HashMap<&str, usize> = services
+        let index: BTreeMap<&str, usize> = services
             .iter()
             .enumerate()
             .map(|(i, s)| (s.name.as_str(), i))

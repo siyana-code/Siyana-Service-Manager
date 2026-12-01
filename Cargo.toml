@@ -1,6 +1,6 @@
 [package]
 name = "siyana-service-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Siyana OS init and service manager"
 repository = "https://github.com/siyana-code/Siyana-Service-Manager"
@@ -13,7 +13,11 @@ path = "src/bin/siyana-init.rs"
 name = "siyanactl"
 path = "src/bin/siyanactl.rs"
 
+# Everything must build without `std` (`core` + `alloc` + `libsiyana`), so the
+# same code runs on Linux today and on Siyana once the kernel has processes.
+# Check with: cargo check --target x86_64-unknown-none
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-toml = "1"
-libc = "0.2"
+libsiyana = { git = "https://github.com/siyana-code/Siyana-OS", branch = "develop" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+spin = "0.9"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }

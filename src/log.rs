@@ -3,19 +3,20 @@
 //! Goes to stderr for now. Once the logging daemon (apps.md 0.2) exists,
 //! this is where init will forward its messages.
 
-use std::sync::OnceLock;
-use std::time::Instant;
+use core::fmt;
 
-static START: OnceLock<Instant> = OnceLock::new();
+use libsiyana::time::Instant;
+
+static START: spin::Once<Instant> = spin::Once::new();
 
 /// Fix the zero point for timestamps. Call once, early in `main`.
 pub fn init() {
-    START.get_or_init(Instant::now);
+    START.call_once(Instant::now);
 }
 
-pub fn write(level: &str, msg: std::fmt::Arguments) {
-    let t = START.get_or_init(Instant::now).elapsed();
-    eprintln!(
+pub fn write(level: &str, msg: fmt::Arguments) {
+    let t = START.call_once(Instant::now).elapsed();
+    libsiyana::eprintln!(
         "[{:5}.{:03}] siyana-init: {level}{msg}",
         t.as_secs(),
         t.subsec_millis()

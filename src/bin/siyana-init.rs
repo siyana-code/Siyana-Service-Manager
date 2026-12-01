@@ -1,14 +1,24 @@
 //! siyana-init: the first userspace process on Siyana OS.
 
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::{Duration, Instant};
+#![cfg_attr(not(target_os = "linux"), no_std, no_main)]
 
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use libsiyana::event::{self, Event};
+use libsiyana::process;
+use libsiyana::time::Instant;
+use libsiyana::{env, eprintln};
 use siyana_service_manager::config::{self, Service};
 use siyana_service_manager::control::{self, Server};
 use siyana_service_manager::graph::Graph;
 use siyana_service_manager::supervisor::{Supervisor, System};
-use siyana_service_manager::{error, info, log, sys, warn};
+use siyana_service_manager::{error, info, log, warn};
+
+libsiyana::entry!(app_main);
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/siyana/services";
 
@@ -17,43 +27,64 @@ const DEFAULT_CONFIG_DIR: &str = "/etc/siyana/services";
 const TICK: Duration = Duration::from_millis(100);
 
 const USAGE: &str = "\
-usage: siyana-init [--config-dir DIR] [--socket PATH]
+usage: siyana-init [--config-dir DIR] [--name NAME]
 
   --config-dir DIR   service definitions (*.toml), default /etc/siyana/services
-  --socket PATH      control socket for siyanactl
-                     default $SIYANA_INIT_SOCKET, $XDG_RUNTIME_DIR/siyana/init.sock,
-                     or /run/siyana/init.sock
+  --name NAME        IPC name siyanactl connects to, default siyana-init
 
-SIGTERM or SIGINT (Ctrl-C) stops all services and exits.";
+A shutdown request (Ctrl-C, or Terminate from another process) stops all
+services and exits.";
 
 struct Args {
-    config_dir: PathBuf,
-    socket: PathBuf,
+    config_dir: String,
+    name: String,
 }
 
-fn parse_args() -> Result<Args, String> {
+enum Parsed {
+    Run(Args),
+    Exit(i32),
+}
+
+fn parse_args() -> Parsed {
     let mut args = Args {
         config_dir: DEFAULT_CONFIG_DIR.into(),
-        socket: control::default_socket_path(),
+        name: control::DEFAULT_NAME.into(),
     };
-    let mut it = std::env::args().skip(1);
+    let argv = env::args();
+    let mut it = argv.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--config-dir" => {
-                args.config_dir = it.next().ok_or("--config-dir needs a value")?.into()
+            "--config-dir" | "--name" => {
+                let Some(value) = it.next() else {
+                    eprintln!("{arg} needs a value");
+                    return Parsed::Exit(2);
+                };
+                if arg == "--name" {
+                    args.name = value.clone();
+                } else {
+                    args.config_dir = value.clone();
+                }
             }
-            "--socket" => args.socket = it.next().ok_or("--socket needs a value")?.into(),
-            "-h" | "--help" => return Err(USAGE.into()),
-            "-V" | "--version" => return Err(format!("siyana-init {}", env!("CARGO_PKG_VERSION"))),
-            _ => return Err(format!("unknown argument: {arg}\n\n{USAGE}")),
+            "-h" | "--help" => {
+                eprintln!("{USAGE}");
+                return Parsed::Exit(0);
+            }
+            "-V" | "--version" => {
+                eprintln!("siyana-init {}", env!("CARGO_PKG_VERSION"));
+                return Parsed::Exit(0);
+            }
+            _ => {
+                eprintln!("unknown argument: {arg}\n\n{USAGE}");
+                return Parsed::Exit(2);
+            }
         }
     }
-    Ok(args)
+    Parsed::Run(args)
 }
 
 /// Load and order the services. As PID 1, init must never exit, so a bad
 /// configuration leaves it running with no services instead.
-fn load(dir: &std::path::Path, is_pid1: bool) -> Result<(Vec<Service>, Graph), ExitCode> {
+fn load(dir: &str, is_pid1: bool) -> Option<(Vec<Service>, Graph)> {
     let loaded = config::load_dir(dir)
         .map_err(|e| e.to_string())
         .and_then(|services| match Graph::build(&services) {
@@ -61,99 +92,100 @@ fn load(dir: &std::path::Path, is_pid1: bool) -> Result<(Vec<Service>, Graph), E
             Err(e) => Err(e.to_string()),
         });
     match loaded {
-        Ok(ok) => Ok(ok),
+        Ok(ok) => Some(ok),
         Err(e) if is_pid1 => {
             error!("{e}; starting no services");
-            Ok((Vec::new(), Graph::build(&[]).unwrap()))
+            Some((Vec::new(), Graph::build(&[]).unwrap()))
         }
         Err(e) => {
             error!("{e}");
-            Err(ExitCode::FAILURE)
+            None
         }
     }
 }
 
-fn main() -> ExitCode {
+fn app_main() -> i32 {
     log::init();
     let args = match parse_args() {
-        Ok(a) => a,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return if msg.starts_with("usage") || msg.starts_with("siyana-init ") {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
+        Parsed::Run(a) => a,
+        Parsed::Exit(code) => return code,
     };
 
-    let is_pid1 = sys::getpid() == 1;
+    let pid = process::id();
+    let is_pid1 = pid == 1;
     info!(
-        "starting (version {}, pid {})",
-        env!("CARGO_PKG_VERSION"),
-        sys::getpid()
+        "starting (version {}, pid {pid})",
+        env!("CARGO_PKG_VERSION")
     );
-    if !is_pid1 && let Err(e) = sys::become_subreaper() {
-        warn!("cannot become subreaper, orphans will not be reaped: {e}");
-    }
-    if let Err(e) = sys::install_signal_handlers() {
-        error!("cannot install signal handlers: {e}");
-        return ExitCode::FAILURE;
+    // PID 1 inherits orphans automatically; anywhere else (testing on
+    // Linux) ask for them so they get reaped like on the real system.
+    if !is_pid1 && let Err(e) = process::become_reaper() {
+        warn!("cannot become reaper, orphans will not be reaped: {e}");
     }
 
-    let (services, graph) = match load(&args.config_dir, is_pid1) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
+    let Some((services, graph)) = load(&args.config_dir, is_pid1) else {
+        return 1;
     };
     info!(
         "loaded {} service(s) from {}",
         services.len(),
-        args.config_dir.display()
+        args.config_dir
     );
 
-    let server = match Server::bind(&args.socket) {
+    let server = match Server::bind(&args.name) {
         Ok(s) => {
-            info!("control socket at {}", args.socket.display());
+            info!("control endpoint: {}", args.name);
             Some(s)
         }
         Err(e) => {
-            warn!("no control socket ({}): {e}", args.socket.display());
+            warn!("no control endpoint ({}): {e}", args.name);
             None
         }
     };
+    let watch: Vec<libsiyana::Handle> = server.iter().map(Server::handle).collect();
 
     let mut sup = Supervisor::new(System, services, graph);
     loop {
-        if sys::take_shutdown_request() {
-            sup.begin_shutdown();
-        }
         let now = Instant::now();
-        for (pid, status) in sys::reap() {
+        for (pid, status) in process::reap() {
             sup.on_exit(pid, status, now);
         }
-        if let Some(server) = &server {
-            server.serve(&mut sup);
-        }
-        sup.tick(Instant::now());
-
+        sup.tick(now);
         if sup.is_finished() {
             break;
         }
-        sys::wait_readable(server.as_ref().map(Server::fd), TICK);
+
+        let events = event::wait(Some(TICK), &watch).unwrap_or_else(|e| {
+            warn!("event wait failed: {e}");
+            libsiyana::time::sleep(TICK);
+            Vec::new()
+        });
+        for ev in events {
+            match ev {
+                Event::Shutdown => sup.begin_shutdown(),
+                // Reaped at the top of the loop.
+                Event::ChildExited => {}
+                Event::Readable(_) => {
+                    if let Some(server) = &server {
+                        server.serve(&mut sup);
+                    }
+                }
+            }
+        }
     }
 
-    // Reap anything left over (e.g. orphans of stopped services).
-    sys::reap();
+    // Collect anything left over (e.g. orphans of stopped services).
+    process::reap();
+    drop(server);
     info!("all services stopped");
     if is_pid1 {
         // PID 1 exiting panics the kernel. Until Siyana has a power-off
-        // system call, halt here and keep reaping.
+        // call, halt here and keep reaping.
         info!("system halted");
-        drop(server);
         loop {
-            sys::reap();
-            sys::wait_readable(None, Duration::from_secs(1));
+            process::reap();
+            let _ = event::wait(Some(Duration::from_secs(1)), &[]);
         }
     }
-    ExitCode::SUCCESS
+    0
 }

@@ -6,9 +6,13 @@ reaps orphaned processes, and shuts everything down in reverse order.
 `siyanactl` controls it.
 
 This is item **0.1** in Siyana OS's [apps roadmap](https://github.com/siyana-code/Siyana-OS/blob/develop/docs/apps.md).
-Siyana does not run userspace processes yet (kernel Phase 4), so this builds
-and runs on Linux today. All OS calls go through `src/sys/`, a stand-in for
-`libsiyana`; moving to Siyana means adding a Siyana backend there.
+
+It is written against [`libsiyana`](https://github.com/siyana-code/Siyana-OS/tree/develop/libsiyana)
+and uses only `core`, `alloc` and `libsiyana`, never `std`. The same code:
+
+- **runs on Linux today**, through libsiyana's Linux backend, and
+- **builds for Siyana** (`x86_64-unknown-none`) as static ELF binaries that
+  run once the kernel implements processes (Phase 4).
 
 ## Try it
 
@@ -35,6 +39,10 @@ shell-forker         daemon   41217    0         running (5s)
 Other commands: `start NAME`, `stop NAME`, `restart NAME`, `shutdown`.
 Ctrl-C (or SIGTERM) on `siyana-init` also shuts down cleanly.
 
+`siyanactl` finds init by its IPC name, `siyana-init` by default (`--name`
+on both programs changes it). On Linux, libsiyana keeps IPC endpoints under
+`$SIYANA_IPC_DIR`, default `$XDG_RUNTIME_DIR/siyana-ipc`.
+
 ## Service files
 
 One TOML file per service in the config directory (default
@@ -54,7 +62,7 @@ requires = ["devd", "mount"]                  # start after these are ready
 | `restart` | `"on-failure"` | `never`, `on-failure`, `always` |
 | `restart_delay_ms` | `500` | First restart delay; doubles each time, capped at 30 s |
 | `max_restarts` | `5` | Consecutive failures before giving up (counter resets after 10 s of uptime) |
-| `stop_timeout_ms` | `5000` | SIGTERM, then SIGKILL after this long |
+| `stop_timeout_ms` | `5000` | Ask to stop (Terminate), then force (Kill) after this long |
 | `env` | `{}` | Extra environment variables |
 | `working_dir` | init's | Working directory |
 | `enabled` | `true` | `false` = start only via `siyanactl start` |
@@ -68,23 +76,32 @@ Unknown fields, unknown dependencies and dependency cycles are errors.
   starts a service once all its dependencies are ready.
 - **Supervision**: each service runs in its own process group. When it exits,
   init restarts it per its `restart` policy with exponential back-off.
-- **Reaping**: init collects every exited child, including orphans. On Linux,
-  when not PID 1, it becomes a *child subreaper* so it can do this in testing.
-- **Shutdown**: a service gets SIGTERM only after everything that requires it
-  has stopped; SIGKILL follows after `stop_timeout_ms`.
+- **Events, not signals**: the main loop waits on libsiyana's event queue,
+  which delivers `Shutdown` (Ctrl-C / Terminate), `ChildExited`, and
+  `Readable` when `siyanactl` connects. No signal handlers anywhere.
+- **Reaping**: init collects every exited child, including orphans. When not
+  PID 1 it calls `become_reaper()` so this also works while testing on Linux.
+- **Shutdown**: a service is asked to stop (Terminate) only after everything
+  that requires it has stopped; Kill follows after `stop_timeout_ms`.
 - **PID 1 rules**: init never exits as PID 1. A bad config means it runs with
   no services; after shutdown it halts in place.
 
 Code map: `config.rs` (service files), `graph.rs` (ordering),
-`supervisor.rs` (state machine), `control.rs` (socket protocol),
-`sys/` (OS interface), `src/bin/` (the two programs).
+`supervisor.rs` (state machine, OS access via a `Platform` trait so tests use
+a fake), `control.rs` (IPC protocol), `log.rs`, `src/bin/` (the two programs).
 
 ## Development
 
 ```bash
-cargo test                                 # unit + end-to-end tests
+cargo test                                 # unit + end-to-end tests (Linux)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+
+rustup target add x86_64-unknown-none      # once
+cargo build --release --target x86_64-unknown-none   # Siyana binaries
 ```
+
+The Siyana build is the check that nothing uses `std`: if it compiles for
+`x86_64-unknown-none`, it will run on Siyana. CI runs it on every push.
 
 Branches follow Siyana OS: `develop` is the default, `main` gets releases.

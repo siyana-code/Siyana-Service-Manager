@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
+const NAME: &str = "test-init";
+
 struct Init {
     child: Child,
-    socket: PathBuf,
+    /// `SIYANA_IPC_DIR` for this test: libsiyana's Linux backend puts the
+    /// control socket at `<dir>/sock/<name>`.
+    ipc_dir: PathBuf,
     dir: PathBuf,
 }
 
@@ -19,27 +23,33 @@ impl Init {
         for (file, text) in services {
             std::fs::write(dir.join(format!("{file}.toml")), text).unwrap();
         }
-        let socket = base.join("init.sock");
+        let ipc_dir = base.join("ipc");
         let child = Command::new(env!("CARGO_BIN_EXE_siyana-init"))
+            .env("SIYANA_IPC_DIR", &ipc_dir)
             .arg("--config-dir")
             .arg(&dir)
-            .arg("--socket")
-            .arg(&socket)
+            .arg("--name")
+            .arg(NAME)
             .spawn()
             .unwrap();
         let init = Init {
             child,
-            socket,
+            ipc_dir,
             dir: base,
         };
-        init.wait_until(|| init.socket.exists());
+        init.wait_until(|| init.socket().exists());
         init
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.ipc_dir.join("sock").join(NAME)
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_siyanactl"))
-            .arg("--socket")
-            .arg(&self.socket)
+            .env("SIYANA_IPC_DIR", &self.ipc_dir)
+            .arg("--name")
+            .arg(NAME)
             .args(args)
             .output()
             .unwrap()
@@ -70,7 +80,7 @@ impl Init {
     }
 
     fn status_or_empty(&self) -> String {
-        if self.socket.exists() {
+        if self.socket().exists() {
             self.status()
         } else {
             String::new()
@@ -150,7 +160,10 @@ fn start_stop_restart_and_shutdown() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success());
-    assert!(!init.socket.exists(), "socket should be removed on exit");
+    assert!(
+        !init.socket().exists(),
+        "endpoint should be removed on exit"
+    );
 }
 
 #[test]
@@ -162,11 +175,55 @@ fn bad_config_exits_with_error() {
     let out = Command::new(env!("CARGO_BIN_EXE_siyana-init"))
         .arg("--config-dir")
         .arg(&base)
-        .arg("--socket")
-        .arg(base.join("s"))
+        .env("SIYANA_IPC_DIR", base.join("ipc"))
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&base);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("dependency cycle"));
+}
+
+/// Processes whose command line starts with `prefix`.
+fn processes_with(prefix: &str) -> Vec<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| std::fs::read(e.ok()?.path().join("cmdline")).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+        .filter(|cmd| cmd.starts_with(prefix))
+        .collect()
+}
+
+#[test]
+fn terminate_request_stops_service_and_its_children() {
+    // A unique sleep length marks this test's processes.
+    let marker = format!("61.{}", std::process::id());
+    let mut init = Init::start(
+        "term",
+        &[(
+            "forker",
+            &format!("exec = [\"/bin/sh\", \"-c\", \"sleep {marker} & sleep {marker}; wait\"]"),
+        )],
+    );
+    init.wait_until(|| processes_with(&format!("sleep {marker}")).len() == 2);
+
+    // What Ctrl-C or a Terminate from another process looks like on Linux.
+    let pid = init.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = init.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "init did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+    init.wait_until(|| processes_with(&format!("sleep {marker}")).is_empty());
 }

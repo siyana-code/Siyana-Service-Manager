@@ -1,38 +1,32 @@
-//! Control socket between `siyanactl` and `siyana-init`.
+//! Control channel between `siyanactl` and `siyana-init`, over libsiyana IPC.
 //!
-//! Protocol: the client sends one command line (`status`, `start NAME`,
-//! `stop NAME`, `restart NAME`, `shutdown`), init replies with text and
-//! closes the connection. A reply starting with `error: ` means failure.
+//! Protocol: the client connects to the IPC name (default `siyana-init`),
+//! sends one command line (`status`, `start NAME`, `stop NAME`,
+//! `restart NAME`, `shutdown`) and closes its sending side. Init replies
+//! with text and closes the connection. A reply starting with `error: `
+//! means failure.
 //!
-//! Uses a Unix socket on Linux; on Siyana this becomes the native IPC
-//! channel once the kernel has one.
+//! On Linux, IPC names are Unix sockets under `$SIYANA_IPC_DIR` (default
+//! `$XDG_RUNTIME_DIR/siyana-ipc`); on Siyana they are kernel IPC endpoints.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use libsiyana::event::{self, Event};
+use libsiyana::ipc::{Listener, Stream};
+use libsiyana::time::Instant;
 
 use crate::supervisor::{Platform, Supervisor};
 use crate::warn;
 
-pub const SOCKET_ENV: &str = "SIYANA_INIT_SOCKET";
-
-/// `$SIYANA_INIT_SOCKET`, else `$XDG_RUNTIME_DIR/siyana/init.sock` (a normal
-/// user session on Linux), else `/run/siyana/init.sock` (the real system).
-pub fn default_socket_path() -> PathBuf {
-    if let Some(p) = std::env::var_os(SOCKET_ENV) {
-        return p.into();
-    }
-    let base =
-        std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/run"), PathBuf::from);
-    base.join("siyana").join("init.sock")
-}
+pub const DEFAULT_NAME: &str = "siyana-init";
 
 /// Max time one client may take to send its command. Init is single
 /// threaded, so a slow client stalls supervision for at most this long.
 const CLIENT_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_REQUEST: u64 = 1024;
+const MAX_REQUEST: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
@@ -59,80 +53,80 @@ impl Request {
 }
 
 pub struct Server {
-    listener: UnixListener,
-    path: PathBuf,
+    listener: Listener,
 }
 
 impl Server {
-    pub fn bind(path: &Path) -> io::Result<Server> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // A socket left over from a previous run blocks bind.
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "{} is in use; is another siyana-init running?",
-                    path.display()
-                ),
-            ));
-        }
-        let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path)?;
-        listener.set_nonblocking(true)?;
+    /// Fails with `AlreadyExists` if another init holds the name.
+    pub fn bind(name: &str) -> libsiyana::Result<Server> {
         Ok(Server {
-            listener,
-            path: path.to_path_buf(),
+            listener: Listener::bind(name)?,
         })
     }
 
-    pub fn fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
+    /// Watch this in `event::wait`; `Readable` means a client is waiting.
+    pub fn handle(&self) -> libsiyana::Handle {
+        self.listener.handle()
     }
 
-    /// Handle every pending connection.
+    /// Serve one waiting client. Call when the listener is readable.
     pub fn serve<P: Platform>(&self, sup: &mut Supervisor<P>) {
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if let Err(e) = handle(stream, sup) {
-                        warn!("control: {e}");
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) => {
-                    warn!("control: accept failed: {e}");
-                    return;
-                }
+        let mut stream = match self.listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("control: accept failed: {e}");
+                return;
             }
+        };
+        let line = match read_request(&mut stream, sup) {
+            Ok(line) => line,
+            Err(e) => {
+                warn!("control: {e}");
+                return;
+            }
+        };
+        let reply = Request::parse(&line)
+            .and_then(|req| execute(req, sup))
+            .unwrap_or_else(|e| format!("error: {e}\n"));
+        if let Err(e) = stream.write_all(reply.as_bytes()) {
+            warn!("control: cannot reply: {e}");
         }
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+/// Read up to the first newline (or end of input), waiting at most
+/// `CLIENT_TIMEOUT`. Waiting on the stream also collects init's own
+/// events; a shutdown request that arrives meanwhile is applied here, and
+/// child exits need nothing (the main loop reaps every iteration).
+fn read_request<P: Platform>(
+    stream: &mut Stream,
+    sup: &mut Supervisor<P>,
+) -> Result<String, String> {
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !buf.contains(&b'\n') && buf.len() < MAX_REQUEST {
+        let left = deadline.duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("client timed out".into());
+        }
+        let events = event::wait(Some(left), &[stream.handle()]).map_err(|e| e.to_string())?;
+        let mut readable = false;
+        for ev in events {
+            match ev {
+                Event::Shutdown => sup.begin_shutdown(),
+                Event::ChildExited => {}
+                Event::Readable(_) => readable = true,
+            }
+        }
+        if readable {
+            match stream.read(&mut chunk).map_err(|e| e.to_string())? {
+                0 => break,
+                n => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
     }
-}
-
-fn handle<P: Platform>(stream: UnixStream, sup: &mut Supervisor<P>) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-
-    let mut line = String::new();
-    BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
-
-    let reply = match Request::parse(&line) {
-        Ok(req) => execute(req, sup),
-        Err(e) => Err(e),
-    };
-    let text = match reply {
-        Ok(text) => text,
-        Err(e) => format!("error: {e}\n"),
-    };
-    (&stream).write_all(text.as_bytes())
+    String::from_utf8(buf).map_err(|_| "request is not UTF-8".into())
 }
 
 fn execute<P: Platform>(req: Request, sup: &mut Supervisor<P>) -> Result<String, String> {
@@ -150,14 +144,16 @@ fn execute<P: Platform>(req: Request, sup: &mut Supervisor<P>) -> Result<String,
     }
 }
 
-/// Client side: send one command and return init's reply.
-pub fn request(path: &Path, command: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(path)?;
+/// Client side: send one command to the init listening on `name` and
+/// return its reply.
+pub fn request(name: &str, command: &str) -> libsiyana::Result<String> {
+    let mut stream = Stream::connect(name)?;
     stream.write_all(command.as_bytes())?;
     stream.write_all(b"\n")?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(reply)
+    stream.shutdown_write()?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    String::from_utf8(reply).map_err(|_| libsiyana::Error::InvalidUtf8)
 }
 
 #[cfg(test)]

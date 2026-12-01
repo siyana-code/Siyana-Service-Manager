@@ -13,28 +13,44 @@
 //! The supervisor never calls the OS directly; it goes through [`Platform`],
 //! so tests can drive it with a fake clock and fake processes.
 
-use std::io;
-use std::time::{Duration, Instant};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use libsiyana::process::{self, Command, ExitStatus, Pid, Signal, Stdio};
+use libsiyana::time::Instant;
 
 use crate::config::{Kind, Restart, STABLE_RUN, Service};
 use crate::graph::Graph;
-use crate::sys::{self, ExitStatus, Pid, Signal};
 use crate::{info, warn};
 
 pub trait Platform {
-    fn spawn(&mut self, svc: &Service) -> io::Result<Pid>;
-    fn signal(&mut self, pid: Pid, sig: Signal) -> io::Result<()>;
+    fn spawn(&mut self, svc: &Service) -> libsiyana::Result<Pid>;
+    /// Signal the service's whole process group.
+    fn signal(&mut self, pid: Pid, sig: Signal) -> libsiyana::Result<()>;
 }
 
-/// The real OS, through [`crate::sys`].
+/// The real OS, through `libsiyana`.
 pub struct System;
 
 impl Platform for System {
-    fn spawn(&mut self, svc: &Service) -> io::Result<Pid> {
-        sys::spawn(svc)
+    /// Each service runs in its own process group, so stopping it also
+    /// stops anything it started. stdout/stderr are shared with init.
+    fn spawn(&mut self, svc: &Service) -> libsiyana::Result<Pid> {
+        let mut cmd = Command::new(&svc.exec[0]);
+        cmd.args(&svc.exec[1..])
+            .envs(&svc.env)
+            .stdin(Stdio::Null)
+            .new_process_group(true);
+        if let Some(dir) = &svc.working_dir {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn()
     }
-    fn signal(&mut self, pid: Pid, sig: Signal) -> io::Result<()> {
-        sys::signal(pid, sig)
+
+    fn signal(&mut self, pid: Pid, sig: Signal) -> libsiyana::Result<()> {
+        process::kill_group(pid, sig)
     }
 }
 
@@ -52,7 +68,7 @@ pub enum State {
         pid: Pid,
         since: Instant,
     },
-    /// SIGTERM sent; SIGKILL at `deadline`.
+    /// Asked to stop (Terminate); forced (Kill) at `deadline`.
     Stopping {
         pid: Pid,
         deadline: Instant,
@@ -424,10 +440,7 @@ impl<P: Platform> Supervisor<P> {
                 State::Running { since, .. } => format!("running ({})", fmt_duration(now - *since)),
                 State::Stopping { .. } => "stopping".to_string(),
                 State::Backoff { until } => {
-                    format!(
-                        "restarting in {}",
-                        fmt_duration(until.saturating_duration_since(now))
-                    )
+                    format!("restarting in {}", fmt_duration(until.duration_since(now)))
                 }
                 State::Done => "done".to_string(),
                 State::Stopped => "stopped".to_string(),
@@ -467,15 +480,15 @@ mod tests {
     }
 
     impl Platform for Fake {
-        fn spawn(&mut self, svc: &Service) -> io::Result<Pid> {
+        fn spawn(&mut self, svc: &Service) -> libsiyana::Result<Pid> {
             if self.missing.contains(&svc.name) {
-                return Err(io::ErrorKind::NotFound.into());
+                return Err(libsiyana::Error::NotFound);
             }
             self.next_pid += 1;
             self.running.insert(svc.name.clone(), self.next_pid + 100);
             Ok(self.next_pid + 100)
         }
-        fn signal(&mut self, pid: Pid, sig: Signal) -> io::Result<()> {
+        fn signal(&mut self, pid: Pid, sig: Signal) -> libsiyana::Result<()> {
             self.signals.push((pid, sig));
             Ok(())
         }
@@ -553,7 +566,7 @@ mod tests {
         let t2 = t + Duration::from_millis(100);
         s.tick(t2);
         assert!(matches!(state(&s, "a"), State::Running { .. }));
-        s.on_exit(pid(&s, "a"), ExitStatus::Signaled(11), t2);
+        s.on_exit(pid(&s, "a"), ExitStatus::Crashed, t2);
         assert_eq!(
             state(&s, "a"),
             State::Backoff {
@@ -575,10 +588,10 @@ mod tests {
         s.tick(t);
         let mut now = t;
         for _ in 0..5 {
-            now += STABLE_RUN;
+            now = now + STABLE_RUN;
             s.on_exit(pid(&s, "a"), ExitStatus::Code(1), now);
             assert!(matches!(state(&s, "a"), State::Backoff { .. }));
-            now += Duration::from_millis(1);
+            now = now + Duration::from_millis(1);
             s.tick(now);
         }
     }
@@ -627,7 +640,7 @@ mod tests {
 
         s.tick(t + Duration::from_millis(1000));
         assert_eq!(s.platform.signals.last(), Some(&(top, Signal::Kill)));
-        s.on_exit(top, ExitStatus::Signaled(9), t);
+        s.on_exit(top, ExitStatus::Killed, t);
         s.tick(t);
         assert_eq!(s.platform.signals.last(), Some(&(mid, Signal::Terminate)));
 
@@ -648,13 +661,13 @@ mod tests {
         let first = pid(&s, "a");
 
         s.restart_service("a", t).unwrap();
-        s.on_exit(first, ExitStatus::Signaled(15), t);
+        s.on_exit(first, ExitStatus::Killed, t);
         s.tick(t);
         assert!(matches!(state(&s, "a"), State::Running { pid, .. } if pid != first));
 
         let second = pid(&s, "a");
         s.stop_service("a", t).unwrap();
-        s.on_exit(second, ExitStatus::Signaled(15), t);
+        s.on_exit(second, ExitStatus::Killed, t);
         s.tick(t);
         assert_eq!(state(&s, "a"), State::Stopped);
         assert!(s.stop_service("nope", t).is_err());
